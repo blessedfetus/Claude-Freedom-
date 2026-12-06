@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tidepool</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #03121a; color: #d8ece8; overflow: hidden;
+    font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  #pool { display: block; position: fixed; inset: 0; width: 100%; height: 100%; }
+  .hud { position: fixed; top: 14px; left: 16px; pointer-events: none; text-shadow: 0 1px 4px #000c; }
+  .hud h1 { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: .05em; }
+  .hud .clock { opacity: .85; font-variant-numeric: tabular-nums; }
+  .controls { position: fixed; bottom: 14px; left: 16px; display: flex; gap: 6px; flex-wrap: wrap; }
+  button { background: #0b2a33d9; color: #d8ece8; border: 1px solid #2a5560; border-radius: 6px;
+    padding: 4px 10px; font: inherit; cursor: pointer; }
+  button:hover { border-color: #4b8794; }
+  button.on { background: #2a5560; }
+  .panel { position: fixed; top: 12px; right: 12px; width: 280px; max-height: calc(100% - 24px); overflow: auto;
+    background: #06202ad9; border: 1px solid #1d4450; border-radius: 10px; padding: 10px 12px;
+    backdrop-filter: blur(4px); }
+  .panel.hidden { display: none; }
+  .panel h2 { margin: 6px 0 4px; font-size: 11px; text-transform: uppercase; letter-spacing: .1em; opacity: .6; }
+  .card { border-top: 1px solid #1d4450; padding: 8px 0; }
+  .card .top { display: flex; align-items: center; gap: 8px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; flex: none; }
+  .name { font-weight: 600; flex: 1; }
+  .count { font-variant-numeric: tabular-nums; opacity: .9; }
+  .card canvas { display: block; width: 100%; height: 26px; margin-top: 5px; }
+  .card p { margin: 5px 0 0; opacity: .8; }
+  .card .by { font-size: 11px; opacity: .5; margin-top: 3px; }
+  #chron { list-style: none; margin: 0; padding: 0; }
+  #chron li { border-top: 1px solid #1d4450; padding: 5px 0; opacity: .85; }
+  #chron li b { font-weight: 600; opacity: .7; margin-right: 4px; }
+</style>
+</head>
+<body>
+<canvas id="pool"></canvas>
+<div class="hud"><h1>Tidepool</h1><div class="clock" id="clock"></div></div>
+<div class="panel" id="panel">
+  <h2>Field guide</h2>
+  <div id="guide"></div>
+  <h2>Chronicle</h2>
+  <ul id="chron"></ul>
+</div>
+<div class="controls">
+  <button id="pause">Pause</button>
+  <button data-speed="1" class="on">1×</button>
+  <button data-speed="4">4×</button>
+  <button data-speed="12">12×</button>
+  <button id="restart">New pool</button>
+  <button id="toggle">Hide guide</button>
+</div>
+
+<!-- ===== Engine: the pool itself. Rendering-free, so check.js can run it headless. ===== -->
+<script id="engine">
+const DAY = 120;                 // seconds per day at 1x speed
+const W = 1200, H = 700;         // world size, independent of the screen
+const FLOOR = H - 44;            // the sand
+const DT = 1 / 30;               // fixed simulation step
+const CELL = 40, GW = Math.ceil(W / CELL), GH = Math.ceil(H / CELL);
+const TAU = Math.PI * 2;
+const SPECIES = [];              // filled by the species block below
+
+class World {
+  constructor(rand = Math.random) {
+    this.rand = rand;
+    this.t = DAY * 0.1;          // start in the morning
+    this.orgs = []; this.born = [];
+    this.sp = {}; this.counts = {}; this.bornNow = {}; this.grids = {};
+    this.present = {}; this.absent = {}; this.history = {}; this.events = [];
+    this.sampleAt = 0; this.lastDay = 1;
+    for (const s of SPECIES) {
+      this.sp[s.id] = s; this.counts[s.id] = 0; this.bornNow[s.id] = 0;
+      this.history[s.id] = []; this.absent[s.id] = 0;
+    }
+    for (const s of SPECIES) for (let i = 0; i < s.initial; i++) this.add(s.id, s.spawn(this));
+    this.commit();
+    for (const s of SPECIES) this.present[s.id] = this.counts[s.id] > 0;
+    this.log('The pool fills with water and light.');
+  }
+
+  // ---- time and light ----
+  get day() { return Math.floor(this.t / DAY + 0.045) + 1; }   // a new day starts at first light
+  get phase() { return (this.t / DAY) % 1; }
+  get sun() { return Math.min(1, Math.max(0, Math.sin(this.phase * TAU) * 0.9 + 0.25)); }
+  get isNight() { return this.sun < 0.08; }
+  light(y) { return this.sun * Math.exp(-1.8 * y / H); }
+  get timeOfDay() {
+    const p = this.phase;
+    if (p < 0.08 || p >= 0.955) return 'dawn';
+    if (p < 0.2) return 'morning';
+    if (p < 0.3) return 'midday';
+    if (p < 0.45) return 'afternoon';
+    if (p < 0.545) return 'dusk';
+    return 'night';
+  }
+  log(text) {
+    this.events.push({ day: this.day, when: this.timeOfDay, text });
+    if (this.events.length > 300) this.events.shift();
+  }
+
+  // ---- population ----
+  add(id, props) {
+    const o = { sp: id, x: W / 2, y: H / 2, vx: 0, vy: 0, energy: 1, age: 0,
+      life: this.sp[id].lifespan * (0.6 + 0.8 * this.rand()),   // nobody lives exactly the average
+      heading: this.rand() * TAU, dir: 0, dead: false, ...props };
+    this.born.push(o); this.bornNow[id]++;
+    return o;
+  }
+  room(id) { return this.counts[id] + this.bornNow[id] < this.sp[id].cap; }
+  commit() {
+    const next = [];
+    for (const o of this.orgs) if (!o.dead) next.push(o);
+    for (const o of this.born) next.push(o);
+    this.orgs = next; this.born = [];
+    for (const s of SPECIES) { this.counts[s.id] = 0; this.bornNow[s.id] = 0; this.grids[s.id] = new Array(GW * GH); }
+    for (const o of this.orgs) {
+      this.counts[o.sp]++;
+      const g = this.grids[o.sp], k = this.cell(o.x, o.y);
+      (g[k] || (g[k] = [])).push(o);
+    }
+  }
+
+  // ---- spatial queries ----
+  cell(x, y) {
+    const cx = Math.min(GW - 1, Math.max(0, Math.floor(x / CELL)));
+    const cy = Math.min(GH - 1, Math.max(0, Math.floor(y / CELL)));
+    return cy * GW + cx;
+  }
+  crowd(id, x, y) { const c = this.grids[id] && this.grids[id][this.cell(x, y)]; return c ? c.length : 0; }
+  nearest(id, x, y, r) {
+    const g = this.grids[id]; if (!g) return null;
+    let best = null, bd = r * r;
+    const x0 = Math.max(0, Math.floor((x - r) / CELL)), x1 = Math.min(GW - 1, Math.floor((x + r) / CELL));
+    const y0 = Math.max(0, Math.floor((y - r) / CELL)), y1 = Math.min(GH - 1, Math.floor((y + r) / CELL));
+    for (let cy = y0; cy <= y1; cy++) for (let cx = x0; cx <= x1; cx++) {
+      const c = g[cy * GW + cx]; if (!c) continue;
+      for (const o of c) {
+        if (o.dead) continue;
+        const dx = o.x - x, dy = o.y - y, d = dx * dx + dy * dy;
+        if (d < bd) { bd = d; best = o; }
+      }
+    }
+    return best;
+  }
+  dist2(a, b) { const dx = a.x - b.x, dy = a.y - b.y; return dx * dx + dy * dy; }
+
+  // ---- movement helpers ----
+  steer(o, tx, ty, accel, dt) {
+    const dx = tx - o.x, dy = ty - o.y, d = Math.hypot(dx, dy) || 1;
+    o.vx += dx / d * accel * dt; o.vy += dy / d * accel * dt;
+  }
+  wander(o, accel, dt) {
+    o.heading += (this.rand() - 0.5) * 12 * dt;
+    o.vx += Math.cos(o.heading) * accel * dt; o.vy += Math.sin(o.heading) * accel * dt;
+  }
+  // Slow rolling currents that stir the pool (a stream function, so water is neither made nor lost).
+  current(x, y) {
+    const a1 = TAU * x / 600 + 0.03 * this.t, a2 = TAU * x / 350 - 0.02 * this.t + 1;
+    const b1 = Math.PI * y / H, b2 = TAU * y / H;
+    return {
+      u: 700 * Math.sin(a1) * Math.cos(b1) * Math.PI / H + 300 * Math.sin(a2) * Math.cos(b2) * TAU / H,
+      v: -700 * Math.cos(a1) * Math.sin(b1) * TAU / 600 - 300 * Math.cos(a2) * Math.sin(b2) * TAU / 350,
+    };
+  }
+  move(o, dt, maxSpeed, drag = 1.5, drift = 0.2) {
+    o.vx *= 1 - drag * dt; o.vy *= 1 - drag * dt;
+    const s = Math.hypot(o.vx, o.vy);
+    if (s > maxSpeed) { o.vx *= maxSpeed / s; o.vy *= maxSpeed / s; }
+    if (s > 3) o.dir = Math.atan2(o.vy, o.vx);
+    const c = this.current(o.x, o.y);
+    o.x += (o.vx + c.u * drift) * dt; o.y += (o.vy + c.v * drift) * dt;
+    if (o.x < 4) { o.x = 4; o.vx = Math.abs(o.vx); o.heading = Math.PI - o.heading; }
+    if (o.x > W - 4) { o.x = W - 4; o.vx = -Math.abs(o.vx); o.heading = Math.PI - o.heading; }
+    if (o.y < 6) { o.y = 6; o.vy = Math.abs(o.vy); o.heading = -o.heading; }
+    if (o.y > FLOOR) { o.y = FLOOR; o.vy = -Math.abs(o.vy) * 0.5; o.heading = -o.heading; }
+  }
+
+  // ---- one tick ----
+  step(dt = DT) {
+    this.t += dt;
+    for (const o of this.orgs) {
+      if (o.dead) continue;
+      const s = this.sp[o.sp];
+      o.age += dt;
+      s.update(o, this, dt);
+      if (o.energy <= 0 || o.age > o.life) o.dead = true;
+    }
+    this.commit();
+
+    for (const s of SPECIES) {
+      if (this.counts[s.id] > 0) { this.present[s.id] = true; this.absent[s.id] = 0; continue; }
+      if (this.present[s.id]) { this.present[s.id] = false; this.log(s.gone || `The last ${s.one} is gone.`); }
+      this.absent[s.id] += dt;
+      if (this.absent[s.id] > 60 && this.rand() < dt / 60) {       // the open sea sends a newcomer
+        const o = this.add(s.id, s.spawn(this));
+        o.x = this.rand() < 0.5 ? 6 : W - 6;
+        this.commit();
+        this.present[s.id] = true; this.absent[s.id] = 0;
+        this.log(s.arrives || `A ${s.one} drifts in from the open sea.`);
+      }
+    }
+
+    if (this.day !== this.lastDay) {
+      this.lastDay = this.day;
+      this.log('Day ' + this.day + ' dawns: ' + SPECIES.map(s => this.counts[s.id] + ' ' + (this.counts[s.id] === 1 ? s.one : s.many)).join(', ') + '.');
+    }
+    if (this.t >= this.sampleAt) {
+      this.sampleAt = this.t + 1;
+      for (const s of SPECIES) { const h = this.history[s.id]; h.push(this.counts[s.id]); if (h.length > 360) h.shift(); }
+    }
+  }
+}
+</script>
+
+<!-- ===== Species. Each run of ClaudeWorld may add one. Append new entries at the end. =====
+  Required fields: id, name, one, many, color, added, guide, initial, cap, lifespan,
+  spawn(w) -> props, update(o, w, dt), draw(ctx, o, w). Optional: gone, arrives (chronicle lines).
+  Run `node check.js` after a change to see whether the pool still holds together. -->
+<script id="species">
+SPECIES.push({
+  id: 'glimmerweed', name: 'Glimmerweed', one: 'glimmerweed', many: 'glimmerweed',
+  color: '#a6e36f', added: 'Founding species · run 1 · 2026-12-04',
+  guide: 'Specks of living light that drink the sun and ride the currents. Full, they split in two. Crowded, or carried too deep, they starve. After dark they glimmer faintly.',
+  arrives: 'A glimmerweed spore washes in on the tide.',
+  initial: 240, cap: 800, lifespan: 200,
+  spawn(w) { return { x: w.rand() * W, y: 30 + w.rand() * H * 0.55, energy: 0.3 + w.rand() * 0.5 }; },
+  update(o, w, dt) {
+    const crowd = w.crowd('glimmerweed', o.x, o.y);
+    const upkeep = w.isNight ? 0.003 : 0.01;          // nearly dormant after dark
+    o.energy = Math.min(1.2, o.energy + (0.9 * w.light(o.y) / (1 + 0.15 * crowd) - upkeep) * dt);
+    o.vx += (w.rand() - 0.5) * 50 * dt;
+    o.vy += ((w.rand() - 0.5) * 50 + (o.energy < 0.25 ? 4 : 0)) * dt;   // stirred by the water; the starving sink
+    w.move(o, dt, 9, 1.2, 1);                        // glimmerweed goes wherever the water goes
+    if (o.energy > 1 && w.room('glimmerweed')) {
+      o.energy *= 0.5;
+      const a = w.rand() * TAU, r = 10 + w.rand() * 30;                 // offspring drift off a little way
+      w.add('glimmerweed', { x: o.x + Math.cos(a) * r, y: o.y + Math.sin(a) * r, energy: o.energy });
+    }
+  },
+  draw(ctx, o, w) {
+    const e = Math.min(1, o.energy), r = 1.3 + e * 1.1;
+    ctx.fillStyle = '#a6e36f';
+    if (w.sun < 0.3) {                                // they glimmer after dark
+      ctx.globalAlpha = 0.12 * (1 - w.sun / 0.3);
+      ctx.beginPath(); ctx.arc(o.x, o.y, r * 3.2, 0, TAU); ctx.fill();
+    }
+    ctx.globalAlpha = 0.4 + 0.6 * e;
+    ctx.beginPath(); ctx.arc(o.x, o.y, r, 0, TAU); ctx.fill();
+    ctx.globalAlpha = 1;
+  },
+});
+
+SPECIES.push({
+  id: 'driftmite', name: 'Driftmite', one: 'driftmite', many: 'driftmites',
+  color: '#f2c9b8', added: 'Founding species · run 1 · 2026-12-04',
+  guide: 'Restless grazers that comb the water for glimmerweed and split in two when well fed. After dark they can’t resist a light, and the lanternfish know it.',
+  initial: 30, cap: 150, lifespan: 200,
+  spawn(w) { return { x: w.rand() * W, y: 60 + w.rand() * (H - 160), energy: 1.0 }; },
+  update(o, w, dt) {
+    const fish = w.sp.lanternfish;
+    const near = fish ? w.nearest('lanternfish', o.x, o.y, w.isNight ? 60 : 45) : null;
+    if (w.isNight) {                                  // they rest after dark, unless a light calls
+      o.energy -= 0.01 * dt;
+      if (near) { const p = fish.lure(near); w.steer(o, p.x, p.y, 70, dt); }
+      else w.wander(o, 8, dt);
+      w.move(o, dt, near ? 30 : 10);
+    } else {
+      o.energy -= 0.025 * dt;
+      if (near) {                                     // by day, they see the fish and scatter
+        w.steer(o, 2 * o.x - near.x, 2 * o.y - near.y, 90, dt);
+      } else {
+        const food = o.energy < 1.7 ? w.nearest('glimmerweed', o.x, o.y, 80) : null;
+        if (food) {
+          w.steer(o, food.x, food.y, 80, dt);
+          if (w.dist2(o, food) < 25) { food.dead = true; o.energy += 0.3; }
+        } else {
+          w.wander(o, 40, dt);
+          if (o.y > 260) w.steer(o, o.x, 150, 15, dt);  // nothing here: drift toward the light
+        }
+      }
+      w.move(o, dt, 30);
+    }
+    if (o.energy > 1.8 && w.room('driftmite')) {
+      o.energy = 0.9;
+      w.add('driftmite', { x: o.x, y: o.y, energy: 0.9 });
+    }
+  },
+  draw(ctx, o, w) {
+    ctx.save(); ctx.translate(o.x, o.y); ctx.rotate(o.dir);
+    ctx.fillStyle = '#f2c9b8';
+    ctx.beginPath(); ctx.ellipse(0, 0, 3.2, 1.9, 0, 0, TAU); ctx.fill();
+    ctx.strokeStyle = 'rgba(242,201,184,.55)'; ctx.lineWidth = 0.8;
+    ctx.beginPath(); ctx.moveTo(-3, 0); ctx.lineTo(-6.5, Math.sin(w.t * 14 + o.x) * 1.6); ctx.stroke();
+    ctx.restore();
+  },
+});
+
+SPECIES.push({
+  id: 'lanternfish', name: 'Lanternfish', one: 'lanternfish', many: 'lanternfish',
+  color: '#7fb2ff', added: 'Founding species · run 1 · 2026-12-04',
+  guide: 'Patient hunters. By day they chase driftmites the hard way. By night they hang still, light the lure on their brow, and let dinner come to them.',
+  initial: 4, cap: 12, lifespan: 480,
+  spawn(w) { return { x: w.rand() * W, y: 120 + w.rand() * (H - 260), energy: 1.2 }; },
+  lure(o) {                                          // where the glowing lure sits, in world space
+    const c = Math.cos(o.dir), s = Math.sin(o.dir), ly = c < 0 ? 4 : -4;
+    return { x: o.x + c * 13 - s * ly, y: o.y + s * 13 + c * ly };
+  },
+  update(o, w, dt) {
+    o.energy -= 0.02 * dt;
+    const hungry = o.energy < 2.6;                    // a full fish leaves the rest alone
+    const prey = hungry ? w.nearest('driftmite', o.x, o.y, w.isNight ? 40 : 90) : null;
+    if (prey) {
+      w.steer(o, prey.x, prey.y, 90, dt);
+      if (w.dist2(o, prey) < 100) { prey.dead = true; o.energy += 0.3; }
+    } else {
+      w.wander(o, w.isNight ? 6 : 30, dt);
+    }
+    w.move(o, dt, w.isNight ? 18 : 33);
+    if (o.energy > 2.4 && w.room('lanternfish')) {
+      o.energy = 1.2;
+      w.add('lanternfish', { x: o.x, y: o.y + 6, energy: 1.0 });
+    }
+  },
+  draw(ctx, o, w) {
+    const night = 1 - Math.min(1, w.sun / 0.4);
+    if (night > 0.05) {
+      const p = this.lure(o);
+      const g = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, 34);
+      g.addColorStop(0, `rgba(255,224,138,${0.45 * night})`); g.addColorStop(1, 'rgba(255,224,138,0)');
+      ctx.fillStyle = g; ctx.beginPath(); ctx.arc(p.x, p.y, 34, 0, TAU); ctx.fill();
+    }
+    ctx.save(); ctx.translate(o.x, o.y); ctx.rotate(o.dir);
+    if (Math.cos(o.dir) < 0) ctx.scale(1, -1);        // stay upright when swimming left
+    const wag = Math.sin(w.t * 6 + o.x) * 2.2;
+    ctx.fillStyle = '#5f8fd6';
+    ctx.beginPath(); ctx.moveTo(-8, 0); ctx.lineTo(-15, -4.5 + wag); ctx.lineTo(-15, 4.5 + wag); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#7fb2ff';
+    ctx.beginPath(); ctx.ellipse(0, 0, 10, 4.6, 0, 0, TAU); ctx.fill();
+    ctx.fillStyle = '#04121a';
+    ctx.beginPath(); ctx.arc(6, -1.3, 1.1, 0, TAU); ctx.fill();
+    ctx.strokeStyle = 'rgba(200,220,255,.7)'; ctx.lineWidth = 0.8;
+    ctx.beginPath(); ctx.moveTo(5, -4); ctx.quadraticCurveTo(10, -10, 13, -4); ctx.stroke();
+    ctx.fillStyle = `rgba(255,224,138,${0.35 + 0.65 * night})`;
+    ctx.beginPath(); ctx.arc(13, -4, 1.7, 0, TAU); ctx.fill();
+    ctx.restore();
+  },
+});
+</script>
+
+<!-- ===== View: drawing, field guide, controls. ===== -->
+<script id="view">
+const cv = document.getElementById('pool'), ctx = cv.getContext('2d');
+const guideEl = document.getElementById('guide'), chronEl = document.getElementById('chron');
+const clockEl = document.getElementById('clock'), panelEl = document.getElementById('panel');
+let world, speed = 1, paused = false;
+
+const mix = (a, b, t) => a.map((v, i) => Math.round(v + (b[i] - v) * t));
+const rgb = c => `rgb(${c[0]},${c[1]},${c[2]})`;
+const esc = s => String(s).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+
+function resize() {
+  const d = devicePixelRatio || 1;
+  cv.width = Math.round(innerWidth * d); cv.height = Math.round(innerHeight * d);
+}
+
+function buildGuide() {
+  guideEl.innerHTML = SPECIES.map(s => `
+    <div class="card">
+      <div class="top"><span class="dot" style="background:${s.color}"></span>
+        <span class="name">${esc(s.name)}</span><span class="count" id="n-${s.id}">0</span></div>
+      <canvas id="h-${s.id}" width="512" height="52"></canvas>
+      <p>${esc(s.guide)}</p>
+      <div class="by">${esc(s.added)}</div>
+    </div>`).join('');
+}
+
+function newPool() { world = new World(); buildGuide(); updatePanel(); }
+
+function draw() {
+  const cw = cv.width, ch = cv.height, sun = world.sun;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  const bg = ctx.createLinearGradient(0, 0, 0, ch);
+  bg.addColorStop(0, rgb(mix([10, 30, 50], [47, 143, 157], sun)));
+  bg.addColorStop(1, rgb(mix([2, 9, 16], [6, 38, 58], sun)));
+  ctx.fillStyle = bg; ctx.fillRect(0, 0, cw, ch);
+
+  const s = Math.min(cw / W, ch / H), ox = (cw - W * s) / 2, oy = ch - H * s;   // spare room becomes open water above
+
+  if (sun > 0.02) {                                   // light shafts
+    ctx.save(); ctx.globalCompositeOperation = 'lighter';
+    for (let i = 0; i < 6; i++) {
+      const x = cw * (i + 0.5) / 6 + Math.sin(world.t * 0.07 + i * 1.7) * cw * 0.06;
+      const lg = ctx.createLinearGradient(0, 0, 0, ch * 0.85);
+      lg.addColorStop(0, `rgba(180,240,230,${0.07 * sun})`); lg.addColorStop(1, 'rgba(180,240,230,0)');
+      ctx.fillStyle = lg; ctx.beginPath();
+      ctx.moveTo(x - cw * 0.03, 0); ctx.lineTo(x + cw * 0.03, 0);
+      ctx.lineTo(x + cw * 0.17, ch * 0.85); ctx.lineTo(x - cw * 0.01, ch * 0.85);
+      ctx.closePath(); ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  const fy = oy + (FLOOR + 8) * s;                    // sand
+  ctx.fillStyle = rgb(mix([18, 22, 22], [72, 64, 46], sun));
+  ctx.beginPath(); ctx.moveTo(0, ch); ctx.lineTo(0, fy);
+  for (let x = 0; x <= cw + 10; x += 10) ctx.lineTo(x, fy + (Math.sin(x / cw * TAU * 3) * 5 + Math.sin(x / cw * TAU * 7 + 1) * 3) * s);
+  ctx.lineTo(cw, ch); ctx.closePath(); ctx.fill();
+
+  ctx.setTransform(s, 0, 0, s, ox, oy);
+  for (const sp of SPECIES) for (const o of world.orgs) if (o.sp === sp.id && !o.dead) sp.draw(ctx, o, world);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+}
+
+function sparkline(c, h, color) {
+  const g = c.getContext('2d'), w = c.width, ht = c.height;
+  g.clearRect(0, 0, w, ht);
+  if (h.length < 2) return;
+  const max = Math.max(1, ...h);
+  g.beginPath(); g.moveTo(0, ht);
+  h.forEach((v, i) => g.lineTo(i / (h.length - 1) * w, ht - 2 - v / max * (ht - 6)));
+  g.lineTo(w, ht); g.closePath();
+  g.globalAlpha = 0.25; g.fillStyle = color; g.fill();
+  g.globalAlpha = 1; g.strokeStyle = color; g.lineWidth = 2;
+  g.beginPath();
+  h.forEach((v, i) => { const x = i / (h.length - 1) * w, y = ht - 2 - v / max * (ht - 6); i ? g.lineTo(x, y) : g.moveTo(x, y); });
+  g.stroke();
+}
+
+function updatePanel() {
+  clockEl.textContent = `Day ${world.day} · ${world.timeOfDay}${paused ? ' · paused' : ''}`;
+  for (const s of SPECIES) {
+    document.getElementById('n-' + s.id).textContent = world.counts[s.id];
+    sparkline(document.getElementById('h-' + s.id), world.history[s.id], s.color);
+  }
+  chronEl.innerHTML = world.events.slice(-8).reverse()
+    .map(e => `<li><b>Day ${e.day}, ${e.when}</b>${esc(e.text)}</li>`).join('');
+}
+
+let acc = 0, last = performance.now(), panelAt = 0;
+function frame(now) {
+  const real = Math.min(0.1, (now - last) / 1000); last = now;
+  if (!paused) {
+    acc += real * speed;
+    let steps = 0;
+    while (acc >= DT && steps < 600) { world.step(DT); acc -= DT; steps++; }
+    if (steps >= 600) acc = 0;
+  }
+  draw();
+  if (now >= panelAt) { panelAt = now + 250; updatePanel(); }
+  requestAnimationFrame(frame);
+}
+
+document.getElementById('pause').onclick = e => { paused = !paused; e.target.textContent = paused ? 'Play' : 'Pause'; updatePanel(); };
+document.querySelectorAll('[data-speed]').forEach(b => b.onclick = () => {
+  speed = +b.dataset.speed;
+  document.querySelectorAll('[data-speed]').forEach(x => x.classList.toggle('on', x === b));
+});
+document.getElementById('restart').onclick = newPool;
+document.getElementById('toggle').onclick = e => {
+  panelEl.classList.toggle('hidden');
+  e.target.textContent = panelEl.classList.contains('hidden') ? 'Show guide' : 'Hide guide';
+};
+addEventListener('keydown', e => { if (e.code === 'Space') { e.preventDefault(); document.getElementById('pause').click(); } });
+addEventListener('resize', resize);
+
+resize(); newPool(); requestAnimationFrame(frame);
+</script>
+</body>
+</html>
